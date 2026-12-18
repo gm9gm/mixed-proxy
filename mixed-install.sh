@@ -4,7 +4,7 @@
 # This script never modifies the host firewall or an existing sing-box deployment.
 set -uo pipefail
 umask 077
-VERSION='1.0.1'
+VERSION='1.0.2'
 APP='mixed-proxy'
 ETC='/etc/mixed-proxy'
 OPT='/opt/mixed-proxy'
@@ -32,7 +32,7 @@ require_managed() { managed || { err '未检测到本脚本管理的安装，请
 active() { systemctl is-active --quiet "$SERVICE"; }
 
 # Configuration generator: password is passed only in the child process environment,
-# never as a command-line argument or in a public share URL.
+# never as a command-line argument. Copyable credential URLs are shown only on request.
 build_config() {
     local output=$1 proto=$2 port=$3 listen=$4 sources=$5 dns=$6 username=$7 password=$8 fixture=${9:-}
     MP_PASSWORD="$password" python3 - "$output" "$proto" "$port" "$listen" "$sources" "$dns" "$username" "$fixture" <<'PY'
@@ -470,9 +470,89 @@ edit_proxy() {
     apply_config "$old_port"
 }
 
+# Normalize a copyable address without accepting URL/path/userinfo injection.
+# Public auto-detection accepts only a globally routable IP of the listener family.
+normalize_copy_host() {
+    python3 - "$1" "$2" "${3:-manual}" <<'PYHOST'
+import ipaddress, re, sys
+raw, listen, mode = sys.argv[1:]
+raw = raw.strip()
+if raw.startswith('[') and raw.endswith(']'):
+    raw = raw[1:-1]
+if not raw or '%' in raw:
+    sys.exit(1)
+try:
+    addr = ipaddress.ip_address(raw)
+except ValueError:
+    if mode == 'public' or not raw or len(raw) > 253 or raw.endswith('..'):
+        sys.exit(1)
+    if not all(re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label)
+               for label in raw.rstrip('.').split('.')):
+        sys.exit(1)
+    # Disallow malformed dotted IPv4 literals masquerading as hostnames.
+    if all(ch in '0123456789.' for ch in raw):
+        sys.exit(1)
+    print(raw.lower())
+else:
+    if addr.is_unspecified or addr.is_multicast or addr.is_link_local:
+        sys.exit(1)
+    if listen == '0.0.0.0' and addr.version != 4:
+        sys.exit(1)
+    if listen == '::' and addr.version != 6:
+        sys.exit(1)
+    if mode == 'public' and (not addr.is_global or addr.is_reserved):
+        sys.exit(1)
+    print(str(addr))
+PYHOST
+}
+
+# Query the server's direct outbound address, never send proxy credentials.
+# Egress IP may differ from the externally reachable inbound IP on NAT/VPN VPS.
+detect_copy_host() {
+    local listen=$1 result family
+    if [[ $listen == 127.0.0.1 ]]; then printf '%s\n' '127.0.0.1'; return 0; fi
+    case $listen in 0.0.0.0) family=-4;; ::) family=-6;; *) return 1;; esac
+    result=$(curl -q "$family" --noproxy '*' --proto '=https' --fail --silent \
+        --connect-timeout 3 --max-time 6 --max-filesize 256 https://api64.ipify.org 2>/dev/null) || return 1
+    normalize_copy_host "$result" "$listen" public
+}
+
+# Print one address per line. Userinfo is percent-encoded for URI syntax;
+# the raw colon-delimited format is omitted when credentials are ambiguous.
+format_proxy_lines() {
+    local host=$1 proto=$2 port=$3 reveal=$4 username='' password=''
+    if [[ $reveal == yes ]]; then username=$P_USER; password=$P_PASS; fi
+    MP_COPY_USER="$username" MP_COPY_PASS="$password" python3 - "$host" "$proto" "$port" "$reveal" <<'PYLINES'
+import ipaddress, os, sys
+from urllib.parse import quote
+host, proto, port, reveal = sys.argv[1:]
+try:
+    if ipaddress.ip_address(host).version == 6:
+        host = '[' + host + ']'
+except ValueError:
+    pass
+endpoint = host + ':' + port
+schemes = ['socks5', 'http'] if proto == 'mixed' else ['socks5']
+if reveal != 'yes':
+    print(endpoint)
+    for scheme in schemes:
+        print(scheme + '://' + endpoint)
+else:
+    username = os.environ.pop('MP_COPY_USER')
+    password = os.environ.pop('MP_COPY_PASS')
+    if ':' not in username + password and not any(c.isspace() for c in username + password):
+        print(endpoint + ':' + username + ':' + password)
+    else:
+        print('账号或密码包含冒号/空白，跳过可能无法解析的冒号分隔格式，请使用下方 URL 或单独填写凭据。')
+    userinfo = quote(username, safe='') + ':' + quote(password, safe='')
+    for scheme in schemes:
+        print(scheme + '://' + userinfo + '@' + endpoint)
+PYLINES
+}
+
 show_info() {
     require_managed && load_config || return 1
-    local status='未运行'
+    local status='未运行' host='' detected='' entered=''
     active && status='运行中'
     say '========== 代理连接信息 =========='
     say "服务状态：$status"
@@ -498,7 +578,36 @@ show_info() {
         say '外部地址请填写 VPS 实际可达的公网 IP 或域名，而非通配监听地址。'
         say '若外围安全组放行，客户端可连接此 TCP 端口；建议尽可能限制来源并使用加密隧道。'
     fi
-    if confirm '是否在当前终端显示密码？（勿截图或共享）'; then printf '密码：%s\n' "$P_PASS"; fi
+    if [[ $P_LISTEN == 127.0.0.1 ]]; then
+        host='127.0.0.1'
+    else
+        say '正在检测 VPS 公网出口 IP（仅用于生成连接地址）…'
+        if detected=$(detect_copy_host "$P_LISTEN"); then
+            say "检测到公网出口 IP：$detected（NAT / 中转机器的入站地址可能不同）"
+            if ask "连接地址 [$detected]（回车使用检测值，可填写实际 IP/域名）：" entered; then
+                entered=${entered:-$detected}
+            else
+                entered=''
+            fi
+        else
+            say '未能自动检测到同协议族的公网出口 IP，请手动输入实际可达 IP 或域名。'
+            ask '连接地址（留空跳过地址输出）：' entered || entered=''
+        fi
+        if [[ -n $entered ]]; then
+            host=$(normalize_copy_host "$entered" "$P_LISTEN") || { err '连接地址格式无效或与监听协议族不一致；可重新打开菜单 3。'; host=''; }
+        fi
+    fi
+    if [[ -n $host ]]; then
+        say '========== 可复制连接地址（不含凭据） =========='
+        format_proxy_lines "$host" "$P_PROTO" "$P_PORT" no || err '地址格式生成失败。'
+    fi
+    if confirm '是否显示密码及带认证的可复制地址？（勿截图或共享）'; then
+        printf '密码：%s\n' "$P_PASS"
+        if [[ -n $host ]]; then
+            say '========== 可复制连接地址（含敏感凭据） =========='
+            format_proxy_lines "$host" "$P_PROTO" "$P_PORT" yes || err '认证地址格式生成失败。'
+        fi
+    fi
     unset P_PASS
 }
 
@@ -653,9 +762,50 @@ PY
         ask() { [[ $2 == choice ]] || return 1; printf -v "$2" '%s' ''; }
         choose_access >/dev/null || exit 1
         [[ $P_LISTEN == 0.0.0.0 && -z $P_SOURCES ]] || exit 1
+        # Verify host normalization, correct IPv6 URI brackets, and no password
+        # disclosure before consent. No network lookup is performed in self-test.
+        [[ $(normalize_copy_host '192.0.2.10' 0.0.0.0) == '192.0.2.10' ]] || exit 1
+        [[ $(normalize_copy_host '[2001:db8::10]' ::) == '2001:db8::10' ]] || exit 1
+        [[ $(normalize_copy_host 'Proxy.Example.com' 0.0.0.0) == 'proxy.example.com' ]] || exit 1
+        for bad_host in '0.0.0.0' 'https://proxy.example.com' 'proxy.example.com:21080' '2001:db8::10' '192.0.2.999'; do
+            if normalize_copy_host "$bad_host" 0.0.0.0 >/dev/null 2>&1; then exit 1; fi
+        done
+        # Test public IP discovery without an external request.
+        curl() {
+            case $2 in
+                -4) printf '%s\n' '93.184.216.34';;
+                -6) printf '%s\n' '2606:4700:4700::1111';;
+                *) return 1;;
+            esac
+        }
+        [[ $(detect_copy_host 0.0.0.0) == '93.184.216.34' ]] || exit 1
+        [[ $(detect_copy_host ::) == '2606:4700:4700::1111' ]] || exit 1
+        [[ $(detect_copy_host 127.0.0.1) == '127.0.0.1' ]] || exit 1
+        curl() { printf '%s\n' '0.0.0.0'; }
+        if detect_copy_host 0.0.0.0 >/dev/null 2>&1; then exit 1; fi
+        unset -f curl
+        P_USER='testuser'; P_PASS='example-12!!'
+        format_proxy_lines '192.0.2.10' mixed 21080 no > "$d/copy-ipv4" || exit 1
+        format_proxy_lines '192.0.2.10' mixed 21080 yes > "$d/copy-auth" || exit 1
+        format_proxy_lines '2001:db8::10' mixed 21080 no > "$d/copy-ipv6" || exit 1
+        format_proxy_lines '2001:db8::10' socks 21080 yes > "$d/copy-socks" || exit 1
+        P_PASS='test:@#%/ longpass'
+        format_proxy_lines 'proxy.example.com' mixed 21080 yes > "$d/copy-escaped" || exit 1
+        python3 - "$d" <<'PYCOPY' || exit 1
+from pathlib import Path
+import sys
+p=Path(sys.argv[1]); read=lambda name:(p/name).read_text().splitlines()
+assert read('copy-ipv4') == ['192.0.2.10:21080','socks5://192.0.2.10:21080','http://192.0.2.10:21080']
+assert read('copy-auth') == ['192.0.2.10:21080:testuser:example-12!!','socks5://testuser:example-12%21%21@192.0.2.10:21080','http://testuser:example-12%21%21@192.0.2.10:21080']
+assert read('copy-ipv6') == ['[2001:db8::10]:21080','socks5://[2001:db8::10]:21080','http://[2001:db8::10]:21080']
+assert read('copy-socks') == ['[2001:db8::10]:21080:testuser:example-12!!','socks5://testuser:example-12%21%21@[2001:db8::10]:21080']
+assert 'http://testuser:test%3A%40%23%25%2F%20longpass@proxy.example.com:21080' in read('copy-escaped')
+assert not any(x.startswith('proxy.example.com:21080:testuser:') for x in read('copy-escaped'))
+PYCOPY
+        unset P_PASS P_USER
         write_unit "$d/test.service" || exit 1
         grep -q '^DynamicUser=yes$' "$d/test.service" || exit 1
-        say '离线自检通过：默认全部 IPv4 监听、可选来源限制、认证、JSON 转义、参数拒绝、文件权限、服务定义。'
+        say '离线自检通过：默认全部 IPv4 监听、可选来源限制、认证、IPv4/IPv6 复制格式、URL 凭据转义、JSON、文件权限、服务定义。'
         say '尚未执行真实 sing-box 内核校验、系统服务启动或公网连通性验证。'
     )
 }
